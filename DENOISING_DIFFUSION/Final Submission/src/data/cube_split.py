@@ -85,8 +85,10 @@ def split_cubes(
 
     Args:
         data_dir: root folder of per-run subfolders.
-        n_holdout: number of RunID groups to reserve ENTIRELY for inference.
-        val_fraction: fraction of the remaining (non-holdout) RunID groups used for validation.
+        n_holdout: nonnegative number of RunID groups reserved entirely for inference.
+        val_fraction: fraction in [0, 1) of the remaining RunID groups used for
+            validation. When at least two groups remain, both train and validation
+            receive at least one group.
         seed: RNG seed for reproducible splits.
         verbose: print a summary.
 
@@ -94,6 +96,11 @@ def split_cubes(
         (train_cubes, val_cubes, holdout_cubes): each a list of cube dicts
         {folder, run_id, clean, dirty}. Holdout cubes share NO RunID with train/val.
     """
+    if n_holdout < 0:
+        raise ValueError(f"n_holdout ({n_holdout}) must be nonnegative")
+    if not 0 <= val_fraction < 1:
+        raise ValueError(f"val_fraction ({val_fraction}) must be in [0, 1)")
+
     cubes = list_cubes(data_dir)
     if not cubes:
         raise FileNotFoundError(f"No valid cube pairs found under {data_dir}")
@@ -118,7 +125,8 @@ def split_cubes(
 
     # val split over the REMAINING run groups (cube-level, by RunID)
     n_val = int(round(len(remaining_runs) * val_fraction))
-    n_val = max(1, n_val) if len(remaining_runs) > 1 else 0   # keep >=1 val if possible
+    # Reserve at least one group for training even when rounding favors validation.
+    n_val = min(max(1, n_val), len(remaining_runs) - 1)
     val_runs = sorted(remaining_runs[:n_val])
     train_runs = sorted(remaining_runs[n_val:])
 
