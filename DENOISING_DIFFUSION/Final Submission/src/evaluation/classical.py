@@ -148,6 +148,9 @@ def tune_on_validation(
         {method: {"param": best, "psnr": ..., "ssim": ..., "mse": ...,
                   "all": [(param, metrics), ...]}}
 
+    Raises:
+        ValueError: if the validation dataset is empty or max_channels is nonpositive.
+
     Selection is by mean PSNR, the same fixed metric the hyperparameter sweep
     scores on, so "best classical" and "best learned" are chosen the same way.
     """
@@ -155,6 +158,12 @@ def tune_on_validation(
     grids = grids or DEFAULT_GRIDS
 
     n = len(val_ds) if max_channels is None else min(max_channels, len(val_ds))
+    if n <= 0:
+        raise ValueError(
+            "Tuning requires at least one validation channel. "
+            "Check the validation dataset and max_channels."
+        )
+
     pairs = []
     for i in range(n):
         d, c = val_ds[i][0], val_ds[i][1]

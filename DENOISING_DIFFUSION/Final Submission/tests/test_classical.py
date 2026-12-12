@@ -13,6 +13,7 @@ Smoke tests for the classical denoising baselines:
      a noisier set -- i.e. the sweep responds to the data, not to a constant.
   8. `denoise_cube` filters channel-by-channel and preserves cube shape.
   9. `summarise_improvements` reproduces mean/std with ddof=1 and ignores NaNs.
+ 10. tuning requires at least one validation channel.
 """
 
 import numpy as np
@@ -136,6 +137,19 @@ assert abs(s["M0"]["std"] - 10.0) < 1e-9, s          # ddof=1 over (60,70,80)
 assert s["M2"]["n"] == 2, s                           # the NaN row is dropped
 print(f"[9] summary OK: M0 {s['M0']['mean']:+.1f} +/- {s['M0']['std']:.1f} "
       f"(n={s['M0']['n']}), M2 n={s['M2']['n']} after dropping NaN")
+
+# [10] never select a filter parameter from an empty sweep
+for dataset, cap in ((_DS([]), None), (_DS(pairs), 0), (_DS(pairs), -1)):
+    try:
+        tune_on_validation(dataset, methods=("gaussian",), max_channels=cap, verbose=False)
+    except ValueError as exc:
+        assert "validation channel" in str(exc), exc
+    else:
+        raise AssertionError(f"accepted empty validation sweep with max_channels={cap}")
+
+single = tune_on_validation(_DS(pairs), methods=("gaussian",), max_channels=1, verbose=False)
+assert np.isfinite(single["gaussian"]["psnr"])
+print("[10] tuning rejects empty sweeps and accepts one validation channel")
 
 print("\n" + "=" * 60)
 print("All classical-baseline tests PASSED")
