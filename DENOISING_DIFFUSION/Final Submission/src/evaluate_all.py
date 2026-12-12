@@ -135,6 +135,10 @@ def infer_full_image(
 
     # Stitch: linear weight (1 everywhere in this simple version, edge blending via overlap average)
     for pred, (r, c), (lo, hi) in zip(patch_preds, positions, norms):
+        # Undo the dirty-patch scaling before averaging overlapping predictions.
+        # Constant patches skipped normalization, just as in training.
+        if hi > lo:
+            pred = pred * (hi - lo) + lo
         out_sum   [r:r+patch_size, c:c+patch_size] += pred.astype(np.float64)
         out_weight[r:r+patch_size, c:c+patch_size] += 1.0
 
