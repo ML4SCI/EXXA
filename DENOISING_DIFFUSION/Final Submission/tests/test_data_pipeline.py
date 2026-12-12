@@ -44,6 +44,29 @@ class TestAstroDataset:
         clean = np.random.randn(10, 64, 64).astype(np.float32)
         return dirty, clean
     
+    def test_full_image_pair_shares_geometry(self, monkeypatch):
+        rotations = iter([1, 2])
+        monkeypatch.setattr(np.random, "randint", lambda *args: next(rotations))
+        monkeypatch.setattr(np.random, "rand", lambda: 1.0)
+        dirty = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+        dataset = AstroDataset(dirty, dirty + 10, augmentation={"augment": True},
+                               normalize=False, padding=0)
+
+        pair, _ = dataset[0]
+        np.testing.assert_array_equal(pair[0], np.rot90(dirty[0]))
+        torch.testing.assert_close(pair[1], pair[0] + 10)
+
+    def test_validation_loader_preserves_orientation(self, monkeypatch):
+        monkeypatch.setattr(np.random, "randint", lambda *args: 1)
+        monkeypatch.setattr(np.random, "rand", lambda: 1.0)
+        images = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+        _, val = create_dataloaders(images, images, images, images,
+                                    normalize=False, padding=0)
+
+        pair, _ = val.dataset[0]
+        np.testing.assert_array_equal(pair[0], images[0])
+        np.testing.assert_array_equal(pair[1], images[0])
+
     def test_dataset_creation(self, sample_data):
         """Test creating a dataset."""
         dirty, clean = sample_data
