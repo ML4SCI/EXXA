@@ -135,16 +135,12 @@ class AstroDataset(Dataset):
             combined = np.stack(patches, axis=0)  # (n_patches, 2, H, W)
             img_tensor = torch.from_numpy(combined).float()
         else:
-            # Full-image: stack dirty and clean into 2-channel tensor
-            # Add channel dimension
-            dirty_img = np.expand_dims(dirty_img, axis=0)  # (1, H, W)
-            clean_img = np.expand_dims(clean_img, axis=0)  # (1, H, W)
-            
-            # Apply augmentation
+            # Apply the same random rotation and flips to both images.
+            pair = np.stack([dirty_img, clean_img], axis=0)
             if self.transforms:
-                dirty_img = self.transforms(dirty_img)
-                clean_img = self.transforms(clean_img)
-            
+                pair = self.transforms(pair).numpy()
+            dirty_img, clean_img = pair[:1], pair[1:]
+
             # Normalize
             if self.normalize:
                 dirty_img = normalize_image(dirty_img)
@@ -255,7 +251,7 @@ def create_dataloaders(
         val_dataset = AstroDataset(
             dirty=dirty_val,
             clean=clean_val,
-            augmentation=None,  # No augmentation on validation
+            augmentation={"augment": False},  # Keep validation orientation fixed
             normalize=normalize,
             padding=padding,
             patch_size=patch_size,
