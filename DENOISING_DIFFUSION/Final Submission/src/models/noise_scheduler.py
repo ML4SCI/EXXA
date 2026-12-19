@@ -165,23 +165,24 @@ class NoiseScheduler:
             coeff = (1.0 - alphas) / sqrt_one_minus_alphas_cumprod
             mean = (xt - coeff * predicted_noise) / alphas.sqrt()
             
-            # Compute posterior variance
-            # Only add noise if not at t=0
-            if (t > 0).any():
-                # Get previous timestep variance
-                alphas_cumprod_prev = torch.zeros_like(alphas_cumprod)
-                alphas_cumprod_prev[t > 0] = self._extract(
-                    self.alphas_cumprod, t - 1, xt.shape
-                )[t > 0]
-                
-                variance = ((1.0 - alphas_cumprod_prev) / (1.0 - alphas_cumprod)) * (self._extract(self.betas, t, xt.shape))
-                variance = torch.clamp(variance, min=1e-20)
-                
-                logvar = torch.log(variance)
-                noise = torch.randn_like(xt)
-                x_t_minus_1 = mean + (0.5 * logvar).exp() * noise
-            else:
-                x_t_minus_1 = mean
+            # Compute posterior variance, per sample: a batch may mix timesteps.
+            # alpha_bar_{t-1} is 1 at t=0 (the empty product), which makes the posterior
+            # variance exactly 0 there. Filling it with 0 instead gives
+            # beta_0 / (1 - alpha_bar_0) = 1, i.e. unit-variance noise injected into
+            # the final, supposedly noise-free step of every t=0 sample in the batch.
+            nonzero = (t > 0).float().reshape(-1, *((1,) * (xt.dim() - 1)))
+            alphas_cumprod_prev = self._extract(
+                self.alphas_cumprod, (t - 1).clamp(min=0), xt.shape
+            )
+            alphas_cumprod_prev = torch.where(
+                nonzero.bool(), alphas_cumprod_prev, torch.ones_like(alphas_cumprod_prev)
+            )
+
+            variance = ((1.0 - alphas_cumprod_prev) / (1.0 - alphas_cumprod)) * (self._extract(self.betas, t, xt.shape))
+            variance = torch.clamp(variance, min=1e-20)
+
+            noise = torch.randn_like(xt)
+            x_t_minus_1 = mean + nonzero * variance.sqrt() * noise
         
         # Restore training mode
         model.train(was_training)

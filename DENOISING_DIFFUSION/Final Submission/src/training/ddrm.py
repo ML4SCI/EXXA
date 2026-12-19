@@ -95,6 +95,20 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
     DDRM reverse process for a convolution operator, mirroring `generalized_steps`' signature
     so `DenoisingDiffusion.sample` can dispatch to either.
 
+    This is Algorithm 1 / `efficient_generalized_steps` of Kawar et al. (2022) with the SVD
+    replaced by the orthonormal 2-D FFT. Two things must hold for it to be correct, and both
+    are easy to get wrong:
+
+    * The DDRM update lives in the variance-EXPLODING parameterisation
+      ``x_t / sqrt(a_t) = x0 + sigma_t * eps`` with ``sigma_t = sqrt(1 - a_t) / sqrt(a_t)``,
+      but the network was trained on variance-PRESERVING inputs
+      ``x_t = sqrt(a_t) * x0 + sqrt(1 - a_t) * eps``. Every step therefore updates in the VE
+      domain and multiplies by ``sqrt(a_{t-1})`` before the next network call. Mixing the two
+      (VP noise std on an unscaled ``x0``) hands the network inputs it never saw in training.
+    * Which Fourier modes count as "less noisy than y" is decided PER STEP by comparing
+      ``s_k * sigma_{t-1}`` against ``sigma_y`` -- not once with a fixed threshold -- and
+      each of the three cases has its own update (Kawar et al. eq. 7-8).
+
     Args:
         y: the measurement (the dirty image), (B, 1, H, W), in the model's own [-1, 1] scale.
         seq: the timestep subsequence, ascending, as `generalized_steps` takes it.
@@ -104,7 +118,7 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
         sigma_y: measurement noise standard deviation, in the SAME [-1, 1] scale as `y`.
             This is the one parameter that must be got right: it sets the boundary between
             "the instrument measured this mode" and "the prior must invent it".
-        eta: DDIM stochasticity for the unmeasured subspace.
+        eta: DDIM stochasticity (Kawar's eta / eta_A / eta_C).
         eta_b: how hard measured modes are pulled toward the data. 1.0 means "trust the
             measurement fully where the beam passed it", which is the standard choice.
         prediction_type: "eps" or "v", matching what the model was trained with. A v-trained
@@ -112,37 +126,52 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
             is threaded through explicitly rather than defaulted.
         x_cond: optional conditioning image for a conditional model. The project's existing
             DDPM is conditional on the dirty image, so this is passed for compatibility.
+        generator: optional RNG for reproducible sampling.
 
-    Returns (xs, x0_preds), matching `generalized_steps`.
+    Returns (xs, x0_preds), matching `generalized_steps`: ``xs`` are VP-scaled iterates
+    (``xs[-1]`` is the restored image), ``x0_preds`` the per-step clean predictions.
     """
     from src.training.diffusion import compute_alpha
+
+    def fft(z):
+        return torch.fft.fft2(z, norm="ortho")       # orthonormal: plays the role of V^T
+
+    def ifft(z):
+        return torch.real(torch.fft.ifft2(z, norm="ortho"))
+
+    def randn():
+        return torch.randn(y.shape, device=dev, generator=generator)
+
+    def ve_sigma(a):
+        return torch.sqrt(torch.clamp(1.0 - a, min=0.0)) / torch.sqrt(a)
 
     with torch.no_grad():
         n = y.size(0)
         dev = y.device
-        s = transfer[None, None]                       # (1, 1, H, W) singular values
+        s = transfer.to(dev)[None, None]               # (1, 1, H, W) singular values
+        sigma_y = float(sigma_y)
 
-        # Modes the beam suppresses below the noise are unmeasured: the data says nothing
-        # about them and the prior owns them entirely. This threshold IS the algorithm's
-        # boundary between restoration and generation.
-        measured = s > (sigma_y + 1e-8)
+        # A mode the beam nulls exactly carries no information at any noise level: the prior
+        # owns it (Kawar's "missing" case). Every other mode is measured, with per-mode noise
+        # std sigma_y / s_k on the least-squares estimate Ybar = Y / s_k.
+        observed = s > 1e-8
+        s_safe = torch.clamp(s, min=1e-8)
+        Ybar = torch.where(observed, fft(y) / s_safe, torch.zeros_like(fft(y)))
+        noise_k = sigma_y / s_safe                     # std of Ybar, per mode
 
-        Y = torch.fft.fft2(y)
-        # Least-squares estimate in the measured subspace: divide out the beam where it is
-        # safe to, leave zero where it is not.
-        Xhat = torch.where(measured, Y / torch.clamp(s, min=1e-8), torch.zeros_like(Y))
+        # --- initialise x_T ~ p(x_T | y) (Kawar et al. eq. 7) -----------------------------
+        a_T = compute_alpha(b, (torch.ones(n) * seq[-1]).long().to(dev))
+        sig_T = ve_sigma(a_T)
+        informative = observed & (s * sig_T > sigma_y)
+        Z = fft(randn())
+        X = torch.where(informative,
+                        Ybar + torch.sqrt(torch.clamp(sig_T ** 2 - noise_k ** 2, min=0.0)) * Z,
+                        sig_T * Z)
+        xt = torch.sqrt(a_T) * ifft(X)                 # VE -> VP for the network
 
         seq_next = [-1] + list(seq[:-1])
-        # Initialise: the measured modes start from the data, the rest from pure noise.
-        at_T = compute_alpha(b, (torch.ones(n) * seq[-1]).long().to(dev))
-        noise = torch.randn(y.shape, device=dev, generator=generator)
-        Xt = torch.where(measured,
-                         Xhat + torch.fft.fft2(noise) * torch.sqrt(
-                             torch.clamp(1 - at_T, min=0.0)) / torch.clamp(s, min=1e-8),
-                         torch.fft.fft2(noise))
-        xt = torch.real(torch.fft.ifft2(Xt))
-
         xs, x0_preds = [xt.cpu()], []
+        c_det = (1.0 - eta ** 2) ** 0.5
         for i, j in zip(reversed(seq), reversed(seq_next)):
             t = (torch.ones(n) * i).to(dev)
             next_t = (torch.ones(n) * j).to(dev)
@@ -157,25 +186,34 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
             else:
                 x0_t = (xt - out * (1 - at).sqrt()) / at.sqrt()
             x0_t = x0_t.clamp(-1.0, 1.0)
+            # Re-derive eps from the CLAMPED x0 so the deterministic DDIM direction stays
+            # consistent with the x0 estimate actually used below.
+            et = (xt - at.sqrt() * x0_t) / torch.clamp((1 - at).sqrt(), min=1e-8)
             x0_preds.append(x0_t.cpu())
 
-            # --- the DDRM step, per Fourier mode --------------------------------------
-            X0 = torch.fft.fft2(x0_t)
-            sig_next = torch.sqrt(torch.clamp(1 - at_next, min=0.0))
+            # --- the DDRM step, per Fourier mode, in the VE domain -----------------------
+            sig_next = ve_sigma(at_next)               # 0 at the final step
+            X0, E, Z = fft(x0_t), fft(et), fft(randn())
 
-            # Unmeasured modes: ordinary DDIM, the prior is the only source of information.
-            noise = torch.randn(y.shape, device=dev, generator=generator)
-            X_unmeasured = X0 + torch.fft.fft2(noise) * sig_next
+            # Unobserved modes: plain DDIM, the prior is the only source of information.
+            X_missing = X0 + c_det * sig_next * E + eta * sig_next * Z
 
-            # Measured modes: blend the prior's prediction toward the data, weighted by how
-            # well this mode was measured (sigma_y / s_k against the current noise level).
-            frac = torch.clamp(sig_next / torch.clamp(sigma_y / torch.clamp(s, min=1e-8),
-                                                      min=1e-8), max=1.0)
-            X_measured = (1 - eta_b * frac) * X0 + eta_b * frac * Xhat
-            X_measured = X_measured + torch.fft.fft2(noise) * sig_next * eta * (1 - frac)
+            # Modes already LESS noisy than y at this step: pull x0 toward the data in
+            # proportion to sigma_{t-1} / (sigma_y / s_k) (< 1 by construction here).
+            ratio = sig_next / torch.clamp(noise_k, min=1e-12)
+            X_after = X0 + c_det * ratio * (Ybar - X0) + eta * sig_next * Z
 
-            Xt_next = torch.where(measured, X_measured, X_unmeasured)
-            xt_next = torch.real(torch.fft.ifft2(Xt_next))
+            # Modes still NOISIER than y: centre on the data and add only the variance the
+            # measurement does not already account for.
+            X_before = (eta_b * Ybar + (1.0 - eta_b) * X0
+                        + torch.sqrt(torch.clamp(sig_next ** 2 - (eta_b * noise_k) ** 2,
+                                                 min=0.0)) * Z)
+
+            noisier_than_y = s * sig_next >= sigma_y
+            X_next = torch.where(observed,
+                                 torch.where(noisier_than_y, X_before, X_after),
+                                 X_missing)
+            xt_next = torch.sqrt(at_next) * ifft(X_next)   # VE -> VP for the next call
             xs.append(xt_next.cpu())
 
     return xs, x0_preds

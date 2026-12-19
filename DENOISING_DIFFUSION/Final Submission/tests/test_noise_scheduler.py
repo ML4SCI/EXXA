@@ -114,3 +114,39 @@ class TestInvalidSchedule:
     def test_unknown_schedule_raises(self):
         with pytest.raises(ValueError, match="Unknown beta_schedule"):
             NoiseScheduler(beta_schedule="invalid")
+
+
+class _ZeroNoiseModel(torch.nn.Module):
+    """Predicts zero noise, so p_sample's output is mean + sigma_t * z and its spread is sigma_t."""
+
+    def forward(self, x, t):
+        return torch.zeros_like(x)
+
+
+class TestPSample:
+    def test_t0_adds_no_noise(self, scheduler):
+        x = torch.zeros(4, 1, 32, 32)
+        t = torch.zeros(4, dtype=torch.long)
+        out = scheduler.p_sample(_ZeroNoiseModel(), x, t)
+        assert out.std().item() == 0.0
+
+    def test_t0_adds_no_noise_in_mixed_batch(self, scheduler):
+        # A batch mixing t=0 with t>0 must still leave the t=0 samples noise-free:
+        # alpha_bar_{-1} is 1, so the posterior variance at t=0 is exactly 0.
+        torch.manual_seed(0)
+        x = torch.zeros(4, 1, 32, 32)
+        t = torch.tensor([0, 0, 500, 500])
+        out = scheduler.p_sample(_ZeroNoiseModel(), x, t)
+        assert out[:2].std().item() == 0.0
+        assert out[2:].std().item() > 0.0
+
+    def test_variance_matches_posterior(self, scheduler):
+        # For t>0 the injected noise must have the DDPM posterior variance
+        # (1 - abar_{t-1}) / (1 - abar_t) * beta_t, per sample, independent of batch mates.
+        torch.manual_seed(0)
+        x = torch.zeros(2, 1, 128, 128)
+        t = torch.tensor([0, 400])
+        out = scheduler.p_sample(_ZeroNoiseModel(), x, t)
+        ac = scheduler.alphas_cumprod
+        expected = ((1 - ac[399]) / (1 - ac[400]) * scheduler.betas[400]).sqrt().item()
+        assert out[1].std().item() == pytest.approx(expected, rel=0.05)
