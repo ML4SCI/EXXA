@@ -404,8 +404,9 @@ class DenoisingDiffusion:
                 if log_every_step and self.step % log_every_step == 0:
                     print(f"    step {self.step}: loss {loss.item():.4f}", flush=True)
 
-            total += loss.item()
-            count += 1
+            # The loss is a batch mean, and the last batch can be smaller.
+            total += loss.item() * n
+            count += n
         torch.set_grad_enabled(True)
         return total / max(count, 1)
 
