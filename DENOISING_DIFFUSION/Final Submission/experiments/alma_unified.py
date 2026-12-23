@@ -26,19 +26,55 @@ import wiggle_scorecard as ws
 C_KMS = 299792.458
 
 
+def spectral_axis_first(path, hdr, shape):
+    """The planes are read as one run along the spectral axis, described by the axis-3 keywords. That holds when it is the only axis past the image with more than
+    one element: move its keywords to axis 3 when a Stokes axis of length one comes before it, refuse everything else rather than misread it."""
+    if len(shape) < 3:
+        raise ValueError(f"{path}: the first HDU holds no image cube (shape {shape})")
+    axes = {k: (str(hdr.get(f"CTYPE{k}")), int(hdr[f"NAXIS{k}"])) for k in range(3, len(shape) + 1)}
+    long = [k for k, (_, size) in axes.items() if size > 1]
+    if len(long) != 1 or not axes[long[0]][0].upper().startswith(("FREQ", "VRAD", "VELO", "VOPT", "FELO")):
+        raise ValueError(f"{path}: needs exactly one spectral axis (frequency or velocity) with more than one channel and nothing else past the image, got "
+                         + ", ".join(f"{name} x {size}" for name, size in axes.values()) + "; extract one Stokes plane first if there are several")
+    if long[0] != 3:
+        for key in ("CTYPE", "CUNIT", "CRPIX", "CRVAL", "CDELT"):
+            hdr.remove(f"{key}3", ignore_missing=True)
+            if f"{key}{long[0]}" in hdr:
+                hdr[f"{key}3"] = hdr[f"{key}{long[0]}"]
+
+
+def physical(data, hdr):
+    """Stored pixel numbers -> float32 values: BSCALE and BZERO applied, BLANK (integer files only) -> NaN."""
+    scale, zero, blank = np.float64(hdr.get("BSCALE", 1.0)), np.float64(hdr.get("BZERO", 0.0)), hdr.get("BLANK")
+    if data.dtype.kind == "f":
+        blank = None
+    if scale == 1.0 and zero == 0.0 and blank is None:
+        return np.asarray(data, dtype=np.float32)
+    out = np.empty(data.shape, np.float32)
+    for i, plane in enumerate(data):                   # one plane at a time: float64 arithmetic without a float64 copy of the whole cube
+        out[i] = plane * scale + zero
+        if blank is not None:
+            out[i][plane == blank] = np.nan
+    return out
+
+
 def read_cube(path, crop):
     """(C, n, n) float32 with velocity ascending (km/s), the header, pixel (arcsec), beam (arcsec). Accepts a truncated download (whole planes only)."""
+    with open(path, "rb") as f:
+        if f.read(6) != b"SIMPLE":                     # astropy opens .fits.gz, but the planes are mapped straight from the file below
+            raise ValueError(f"{path}: not a plain FITS file; decompress it first if it is compressed")
     with fits.open(path, memmap=True, ignore_missing_end=True) as h:
         hdr = h[0].header
         off = h[0]._data_offset
     shape = tuple(int(hdr[f"NAXIS{k}"]) for k in range(int(hdr["NAXIS"]), 0, -1))
-    dtype = {-32: ">f4", -64: ">f8"}[int(hdr["BITPIX"])]
-    plane = int(np.prod(shape[-2:])) * np.dtype(dtype).itemsize
+    spectral_axis_first(path, hdr, shape)
+    dtype = np.dtype(fits.BITPIX2DTYPE[int(hdr["BITPIX"])]).newbyteorder(">")
+    plane = int(np.prod(shape[-2:])) * dtype.itemsize
     nplanes = min(int(np.prod(shape[:-2])), (os.path.getsize(path) - off) // plane)   # a truncated download keeps its whole planes
     if nplanes < int(np.prod(shape[:-2])):
         print(f"  {os.path.basename(path)} is truncated: {nplanes} of {int(np.prod(shape[:-2]))} planes present", flush=True)
     data = np.memmap(path, dtype=dtype, mode="r", offset=off, shape=(nplanes,) + shape[-2:])
-    cube = np.asarray(data, dtype=np.float32)          # 4D (Stokes, chan, y, x) with one Stokes plane reads as (chan, y, x) here
+    cube = physical(data, hdr)                         # 4D (Stokes, chan, y, x) with one Stokes plane reads as (chan, y, x) here
     C = cube.shape[0]
     nu0 = float(hdr.get("RESTFRQ") or hdr.get("RESTFREQ"))
     ax = float(hdr["CRVAL3"]) + (np.arange(C) + 1 - float(hdr["CRPIX3"])) * float(hdr["CDELT3"])
@@ -48,11 +84,11 @@ def read_cube(path, crop):
         velax = ax / (1.0 if str(hdr.get("CUNIT3", "m/s")).lower().startswith("km") else 1000.0)
     if velax[1] < velax[0]:
         cube, velax = cube[::-1], velax[::-1]
-    n = cube.shape[-1]
-    c = min(crop or n, n); c -= c % 2
-    o = (n - c) // 2
-    cube = np.nan_to_num(np.ascontiguousarray(cube[:, o:o + c, o:o + c]), nan=0.0)   # NaN outside the primary beam -> 0
-    hdr["EXXAOX"], hdr["EXXAOY"] = o, o                                             # pixel offset of this array inside the file's image, for the output WCS
+    ny, nx = cube.shape[-2:]
+    c = min(crop or nx, nx, ny); c -= c % 2
+    oy, ox = (ny - c) // 2, (nx - c) // 2
+    cube = np.nan_to_num(np.ascontiguousarray(cube[:, oy:oy + c, ox:ox + c]), nan=0.0)   # NaN outside the primary beam -> 0
+    hdr["EXXAOX"], hdr["EXXAOY"] = ox, oy                                             # pixel offset of this array inside the file's image, for the output WCS
     pix = abs(float(hdr["CDELT1"])) * 3600
     return cube, np.ascontiguousarray(velax), hdr, pix, beam_of(path, hdr)
 
