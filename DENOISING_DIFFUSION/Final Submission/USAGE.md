@@ -7,7 +7,7 @@ One script, `experiments/alma_unified.py`, takes a line-emission cube in FITS th
 - Python 3.10 or newer and `pip install -r requirements.txt` (numpy 2 is required).
 - The four checkpoints of the final model (see [`MODELS.md`](MODELS.md)). They are passed together, comma-separated, and averaged.
 - A GPU for real cubes. A 301-channel exoALMA cube at 512 px took 26 to 27 minutes on a Kaggle GPU, about 70 minutes with the injection test. CPU works for small cubes (the smoke test below runs a toy cube in about 30 s) but is impractical at full size.
-- A CLEANed image cube (`.fits`, axes RA, Dec, velocity or frequency) with the beam in the header (`BMAJ`, `BMIN`). Any channel width and pixel size. Raw visibilities or a dirty image are not supported.
+- A CLEANed image cube (`.fits`, axes RA, Dec, velocity or frequency) with the beam in the header (`BMAJ`, `BMIN`). Any channel width, pixel size and image shape (the largest centred square is used). One Stokes plane only, and not compressed (`gunzip` a `.fits.gz` first). Raw visibilities or a dirty image are not supported.
 
 Check the installation first; this runs every step of the pipeline on a synthetic cube with a random network and needs no data or checkpoints:
 
