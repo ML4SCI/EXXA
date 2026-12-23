@@ -269,13 +269,17 @@ def clean_noise_planes(cube, lf, beam_px, nsig=5.5):
 def synth_noise(cube, lf, C, seed=0):
     """C planes of noise with the real cube's own statistics, for S5 on cubes whose line fills most of the band (DSHARP HD 142666: 12 line-free planes of 60, the
     injected disc needs 35). Spatial power spectrum = the mean over the line-free planes (white noise convolved with it, as in training: pair_noise_amp), channel
-    correlation = the lag-1 correlation of the line-free planes that are neighbouring channels, imposed as an AR(1) along velocity. Same variance as the real noise."""
+    correlation = the lag-1 correlation of the line-free planes that are neighbouring channels, imposed as an AR(1) along velocity. If no finite
+    adjacent-plane correlations are available, use zero correlation. Same variance as the real noise."""
     noise = cube[lf].astype(np.float64)
     n = cube.shape[-1]
     P = np.mean(np.abs(np.fft.rfft2(noise - noise.mean((1, 2), keepdims=True))) ** 2, axis=0)
     amp = np.sqrt(P) / n
     adj = [i for i in range(len(lf) - 1) if lf[i + 1] == lf[i] + 1]
-    rho = float(np.clip(np.mean([np.corrcoef(noise[i].ravel(), noise[i + 1].ravel())[0, 1] for i in adj]), 0.0, 0.95)) if adj else 0.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        correlations = np.array([np.corrcoef(noise[i].ravel(), noise[i + 1].ravel())[0, 1] for i in adj])
+    correlations = correlations[np.isfinite(correlations)]
+    rho = float(np.clip(np.mean(correlations), 0.0, 0.95)) if correlations.size else 0.0
     rng = np.random.default_rng(seed)
     out, prev = np.empty((C, n, n), np.float32), None
     for c in range(C):
