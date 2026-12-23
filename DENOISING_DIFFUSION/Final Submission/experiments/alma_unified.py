@@ -40,9 +40,17 @@ def read_cube(path, crop):
     data = np.memmap(path, dtype=dtype, mode="r", offset=off, shape=(nplanes,) + shape[-2:])
     cube = np.asarray(data, dtype=np.float32)          # 4D (Stokes, chan, y, x) with one Stokes plane reads as (chan, y, x) here
     C = cube.shape[0]
-    nu0 = float(hdr.get("RESTFRQ") or hdr.get("RESTFREQ"))
     ax = float(hdr["CRVAL3"]) + (np.arange(C) + 1 - float(hdr["CRPIX3"])) * float(hdr["CDELT3"])
     if str(hdr["CTYPE3"]).upper().startswith("FREQ"):
+        for key in ("RESTFRQ", "RESTFREQ"):
+            try:
+                nu0 = float(hdr.get(key))
+            except (TypeError, ValueError):
+                continue
+            if np.isfinite(nu0) and nu0 > 0:
+                break
+        else:
+            raise ValueError("Frequency axis requires a positive, finite RESTFRQ or RESTFREQ")
         velax = C_KMS * (nu0 - ax) / nu0                                      # radio convention
     else:
         velax = ax / (1.0 if str(hdr.get("CUNIT3", "m/s")).lower().startswith("km") else 1000.0)
