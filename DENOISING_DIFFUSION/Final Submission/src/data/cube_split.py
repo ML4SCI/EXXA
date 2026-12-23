@@ -88,7 +88,7 @@ def split_cubes(
         n_holdout: nonnegative number of RunID groups reserved entirely for inference.
         val_fraction: fraction in [0, 1) of the remaining RunID groups used for
             validation. When at least two groups remain, both train and validation
-            receive at least one group.
+            receive at least one group, even when val_fraction=0.
         seed: RNG seed for reproducible splits.
         verbose: print a summary.
 
