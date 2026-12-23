@@ -95,13 +95,13 @@ For an input `MyDisk_13CO.fits`, the folder given by `--out` holds:
 
 | file | content |
 |---|---|
-| `MyDisk_13CO_denoised.fits` | the denoised cube on the input's grid and header |
-| `MyDisk_13CO_m0_raw.fits`, `_m1_raw`, `_m2_raw` | moment maps of the input (M1 and M2 from a quadratic fit to the line, bettermoments) |
+| `MyDisk_13CO_denoised.fits` | the denoised cube on the input's grid, with its sky and spectral axes; planes run from the lowest to the highest velocity, whichever way the input was stored |
+| `MyDisk_13CO_m0_raw.fits`, `_m1_raw`, `_m2_raw` | moment maps of the input (M1 and M2 from a quadratic fit to the line, bettermoments); M0 in the cube's unit times km/s, M1 and M2 in km/s |
 | `MyDisk_13CO_m0_den.fits`, `_m1_den`, `_m2_den` | the same for the denoised cube |
 | `MyDisk_13CO_moments.png` | raw (top) against denoised (bottom): a channel, M0, M1, M2 and a line-free channel |
 | `MyDisk_13CO.png`, `MyDisk_13CO_pv.png` | with `--incl`: the rotation-curve residual maps and the minor-axis PV curves, raw against denoised |
-| `MyDisk_13CO_m1_boot_std.fits` | with `--boot`: the M1 uncertainty map |
-| `report.json` | every number below, plus the settings used |
+| `MyDisk_13CO_m1_boot_std.fits` | with `--boot`: the M1 uncertainty map, in m/s |
+| `report.json` | every number below, plus the settings used; written last, so a folder without it is a run that did not finish |
 
 The checks in `report.json` (defined in [`results/05-real-alma/CHECKS.md`](results/05-real-alma/CHECKS.md)):
 
