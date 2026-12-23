@@ -186,8 +186,10 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
             else:
                 x0_t = (xt - out * (1 - at).sqrt()) / at.sqrt()
             x0_t = x0_t.clamp(-1.0, 1.0)
-            # Re-derive eps from the CLAMPED x0 so the deterministic DDIM direction stays
-            # consistent with the x0 estimate actually used below.
+            # Deliberate departure from Kawar et al.'s code, which reuses the raw network eps:
+            # re-derive eps from the CLAMPED x0 so the deterministic DDIM direction stays
+            # consistent with the x0 estimate actually used below. Identical when the clamp
+            # does not bind.
             et = (xt - at.sqrt() * x0_t) / torch.clamp((1 - at).sqrt(), min=1e-8)
             x0_preds.append(x0_t.cpu())
 
