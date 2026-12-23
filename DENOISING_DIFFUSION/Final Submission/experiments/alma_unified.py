@@ -47,6 +47,7 @@ def read_cube(path, crop):
     else:
         velax = ax / (1.0 if str(hdr.get("CUNIT3", "m/s")).lower().startswith("km") else 1000.0)
     if velax[1] < velax[0]:
+        hdr["CRPIX3"], hdr["CDELT3"] = C + 1 - float(hdr["CRPIX3"]), -float(hdr["CDELT3"])   # the header follows the planes, for write()
         cube, velax = cube[::-1], velax[::-1]
     n = cube.shape[-1]
     c = min(crop or n, n); c -= c % 2
@@ -440,11 +441,17 @@ def bootstrap_m1(a, model, arm, cube, pred, lf, velax, pix, beam, mask, sigma_ra
     return out, np.where(mask, std, np.nan).astype(np.float32)
 
 
-def write(path, data, hdr, keep3d=True):
+def write(path, data, hdr, unit=None):
+    """A cube or a 2-D map on the grid of read_cube's `hdr`. A cube keeps the file's own spectral axis, in the plane order read_cube returned (velocity ascending).
+    `unit` replaces BUNIT for the maps that are not in the cube's unit."""
     h = fits.Header()
-    for k in ("CTYPE1", "CTYPE2", "CDELT1", "CDELT2", "CRVAL1", "CRVAL2", "CUNIT1", "CUNIT2", "BMAJ", "BMIN", "BPA", "BUNIT", "OBJECT", "RESTFRQ"):
+    keys = ("CTYPE1", "CTYPE2", "CDELT1", "CDELT2", "CRVAL1", "CRVAL2", "CUNIT1", "CUNIT2", "RADESYS", "EQUINOX", "BMAJ", "BMIN", "BPA", "BUNIT", "OBJECT",
+            "RESTFRQ", "RESTFREQ", "SPECSYS")
+    for k in keys + (("CTYPE3", "CUNIT3", "CRPIX3", "CRVAL3", "CDELT3") if data.ndim == 3 else ()):
         if k in hdr:
             h[k] = hdr[k]
+    if unit:
+        h["BUNIT"] = unit
     n = data.shape[-1]
     if "CRPIX1" in hdr and "EXXAOX" in hdr:        # the reference pixel of the file, moved by the centre crop and the field crop
         h["CRPIX1"], h["CRPIX2"] = float(hdr["CRPIX1"]) - float(hdr["EXXAOX"]), float(hdr["CRPIX2"]) - float(hdr["EXXAOY"])
@@ -511,6 +518,11 @@ def main():
     ap.add_argument("--boot", type=int, default=0, help="empirical M1 error map from this many re-denoised copies of the denoised cube "
                     "plus new realisations of the cube's own noise (0 = off)")
     a = ap.parse_args()
+    if a.inject_dir:                                             # checked now: S5 runs after the denoising, which takes about half an hour on a real cube
+        need = [os.path.join(a.inject_dir, f"{x}_clean.fits") for x in a.inject_cases.split(",") if x and x != "KepC"]
+        missing = [p for p in need if not os.path.exists(p)]
+        if missing:
+            ap.error(f"--inject-dir / --inject-cases: not found: {', '.join(missing)}")
     tu.GATE = tuple(float(x) for x in a.gate.split(",")) if a.gate else None
     tu.INFER_BEAM, tu.INFER_MODE = a.infer_beam_px, "full"
     os.makedirs(a.out, exist_ok=True)
@@ -558,11 +570,22 @@ def main():
     w = tu.native_wiener(cube, "line", lf)
     pred = run_scaled(a, model, arm, cube, w, dv, beam[0] / pix)      # --scale != 1: on a finer / coarser pixel grid and back (same path as S5)
     print(f"denoised in {(time.time() - t0) / 60:.1f} min", flush=True)
+    # saved before the checks below, so a crash or a time limit in one of them does not cost the result. report.json comes last: it marks a finished run
+    # (the Kaggle kernels skip a disc that has one), so an earlier run's report must not stay next to this run's cube.
+    base = os.path.join(a.out, os.path.splitext(os.path.basename(a.cube))[0].replace(".image", ""))
+    report = os.path.join(a.out, "report.json")
+    if os.path.exists(report):
+        os.remove(report)
+    write(base + "_denoised.fits", pred, hdr)
 
     # ---- S1 / S2
     sig_den = float(pred[lf].std())
     m0r, m1r, m2r = moments(cube, velax, 3.0, sigma_raw)
     m0d, m1d, m2d = moments(pred, velax, 3.0, sigma_raw)
+    m0_unit = f"{hdr['BUNIT']}.km/s" if "BUNIT" in hdr else None
+    for tag, arr, unit in (("m0_raw", m0r, m0_unit), ("m1_raw", m1r, "km/s"), ("m2_raw", m2r, "km/s"),
+                           ("m0_den", m0d, m0_unit), ("m1_den", m1d, "km/s"), ("m2_den", m2d, "km/s")):
+        write(f"{base}_{tag}.fits", arr, hdr, unit)
     s_m0 = sigma_raw * dv * math.sqrt(max(1, C - len(lf)))
     mask = m0r > 5 * s_m0
     bright = mask & (m0r >= np.percentile(m0r[mask], 90)) if mask.any() else mask
@@ -583,13 +606,9 @@ def main():
         rep["S5"] = inject(a, model, arm, cube, lf, velax, pix, beam)
     if a.boot:
         rep["U"], m1_std = bootstrap_m1(a, model, arm, cube, pred, lf, velax, pix, beam, mask, sigma_raw)
-        write(os.path.join(a.out, os.path.splitext(os.path.basename(a.cube))[0].replace(".image", "")) + "_m1_boot_std.fits", m1_std, hdr)
+        write(base + "_m1_boot_std.fits", m1_std, hdr, "m/s")
     rep["minutes"] = (time.time() - t0) / 60
-    json.dump(rep, open(os.path.join(a.out, "report.json"), "w"), indent=1, default=float)
-    base = os.path.join(a.out, os.path.splitext(os.path.basename(a.cube))[0].replace(".image", ""))
-    write(base + "_denoised.fits", pred, hdr)
-    for tag, arr in (("m0_raw", m0r), ("m1_raw", m1r), ("m2_raw", m2r), ("m0_den", m0d), ("m1_den", m1d), ("m2_den", m2d)):
-        write(f"{base}_{tag}.fits", arr, hdr)
+    json.dump(rep, open(report, "w"), indent=1, default=float)
     figure(base + "_moments.png", cube, pred, velax, m0r, m1r, m2r, m0d, m1d, m2d, lf, rep)
     print(json.dumps({k: rep[k] for k in ("S1", "S2") }, indent=1, default=float), flush=True)
     print("ALMA DONE", flush=True)
