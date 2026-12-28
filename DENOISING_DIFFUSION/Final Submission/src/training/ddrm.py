@@ -51,11 +51,15 @@ import torch
 def beam_transfer_function(beam: np.ndarray, shape: Tuple[int, int],
                            device=None) -> torch.Tensor:
     """
-    |FFT(beam)| on the grid `shape`, i.e. the singular values of the convolution operator.
+    FFT(beam) on the grid `shape`, i.e. the transfer function of the convolution.
+
+    This is complex in general: a beam whose transfer goes negative, or carries phase,
+    would lose it to an `abs` here and `apply_operator` would then convolve with the
+    magnitude instead of the beam (#45). Use `beam_singular_values` where DDRM needs the
+    singular values, which are the magnitudes of this.
 
     `beam` is centred (as `estimate_beam_from_pair` returns it); it is zero-padded to `shape`
-    and ifftshift-ed so its peak sits at the origin, which is what makes the FFT real and
-    positive for a symmetric kernel rather than carrying a linear phase ramp.
+    and ifftshift-ed so its peak sits at the origin.
     """
     H, W = shape
     bh, bw = beam.shape
@@ -76,9 +80,20 @@ def beam_transfer_function(beam: np.ndarray, shape: Tuple[int, int],
     cy, cx = H // 2, W // 2
     pad[cy - h:cy - h + bh, cx - w:cx - w + bw] = beam
     pad = np.fft.ifftshift(pad)
-    s = np.abs(np.fft.fft2(pad))
-    t = torch.from_numpy(s).float()
+    transfer = np.fft.fft2(pad)
+    t = torch.from_numpy(transfer.astype(np.complex64))
     return t.to(device) if device is not None else t
+
+
+def beam_singular_values(beam: np.ndarray, shape: Tuple[int, int],
+                         device=None) -> torch.Tensor:
+    """|FFT(beam)|, the singular values of the convolution operator.
+
+    DDRM's data-consistency weights and its measured/unmeasured split are defined on the
+    singular values, so they take the magnitude of the transfer function, never the
+    complex value.
+    """
+    return beam_transfer_function(beam, shape, device=device).abs()
 
 
 def apply_operator(x: torch.Tensor, transfer: torch.Tensor) -> torch.Tensor:
@@ -120,7 +135,7 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
     with torch.no_grad():
         n = y.size(0)
         dev = y.device
-        s = transfer[None, None]                       # (1, 1, H, W) singular values
+        s = transfer.abs()[None, None]                 # (1, 1, H, W) singular values
 
         # Modes the beam suppresses below the noise are unmeasured: the data says nothing
         # about them and the prior owns them entirely. This threshold IS the algorithm's
@@ -130,7 +145,12 @@ def ddrm_steps(y: torch.Tensor, seq, model, b: torch.Tensor, transfer: torch.Ten
         Y = torch.fft.fft2(y)
         # Least-squares estimate in the measured subspace: divide out the beam where it is
         # safe to, leave zero where it is not.
-        Xhat = torch.where(measured, Y / torch.clamp(s, min=1e-8), torch.zeros_like(Y))
+        # Divide by the complex transfer function, not by its magnitude: with a magnitude
+        # the recovered modes carry the wrong phase and the step pulls them to the wrong
+        # target (#45).
+        safe_transfer = torch.where(measured, transfer[None, None],
+                                    torch.ones_like(transfer)[None, None])
+        Xhat = torch.where(measured, Y / safe_transfer, torch.zeros_like(Y))
 
         seq_next = [-1] + list(seq[:-1])
         # Initialise: the measured modes start from the data, the rest from pure noise.
